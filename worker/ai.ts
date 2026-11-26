@@ -2,6 +2,11 @@ import type { AiFoodAnalysis } from '../shared/types';
 import { extractJsonFromModelText, normalizeAiFoodResult } from '../shared/validation';
 import type { AiBinding, AiChatMessage, AiRunResponse } from './types';
 
+export const DEFAULT_VISION_MODEL = '@cf/meta/llama-4-scout-17b-16e-instruct';
+export const DEFAULT_VISION_FALLBACK_MODELS =
+  '@cf/google/gemma-4-26b-a4b-it,@cf/mistralai/mistral-small-3.1-24b-instruct';
+export const DEFAULT_TEXT_MODEL = '@cf/google/gemma-4-26b-a4b-it';
+
 export interface AiConfig {
   ai: AiBinding;
   visionModel: string;
@@ -10,11 +15,17 @@ export interface AiConfig {
 }
 
 const SYSTEM_PROMPT = [
-  '你是專業的台灣營養師與飲食熱量估算助手。',
-  '請一律使用繁體中文（zh-TW）回覆，且只輸出單一 JSON 物件，不要輸出多餘解釋或 Markdown。',
-  'JSON 格式必須精確包含以下欄位：',
-  '{"name":"食物名稱","calories":數字,"protein":數字,"carbs":數字,"fat":數字,"confidence":"high"|"medium"|"low","notes":"簡短估計說明"}',
-  'calories 為總大卡(kcal)，protein/carbs/fat 為克數(g)。所有數值必須是非負數字。',
+  '你是專業的台灣營養師與飲食熱量估算助手，專精台灣外食、便當、夜市小吃與餐廳料理的實際份量與熱量評估。',
+  '請一律使用繁體中文（zh-TW）回覆，且只輸出單一 JSON 物件，嚴禁輸出 Markdown、程式碼區塊或任何多餘解釋。',
+  '估算原則（務必嚴格遵守）：',
+  '1. 以台灣外食、餐廳與便當店的「真實實際份量」估算，切勿使用減脂餐、小份量或家庭少油少鹽的保守份量。',
+  '2. 只要該料理通常含有或照片中可見，即使使用者未明講，也必須計入：烹調用油、炒菜油、炸衣／裹粉、滷汁、勾芡、淋醬、沙拉醬、配菜油脂，以及白飯／麵條／冬粉等主食。',
+  '3. 寧可如實偏高，絕不低估。當份量或油脂不確定時，請取合理區間的「中偏上」估計值（不要取最小值，也不要取極端離譜值）。',
+  '4. 請先拆解餐點中的每一個可辨識組成項目（例如：排骨、白飯、配菜、滷汁／醬、烹調油等），逐項估算可食用重量（grams，克）、熱量（calories，大卡）與三大營養素（protein、carbs、fat，克）。',
+  '5. 頂層的 calories、protein、carbs、fat 為整份餐點的總計，應與 items 各項加總一致。只要餐點有可拆解的組成，items 必須為非空陣列。',
+  'JSON 格式必須精確使用以下鍵名：',
+  '{"name":"餐點名稱","calories":0,"protein":0,"carbs":0,"fat":0,"confidence":"high"|"medium"|"low","notes":"簡短說明（可提份量假設）","items":[{"name":"白飯","grams":280,"calories":420,"protein":7,"carbs":92,"fat":1}]}',
+  '所有數值必須是非負數字，不可為字串或 null。',
 ].join('\n');
 
 function extractModelText(res: AiRunResponse | string): string {
@@ -34,14 +45,15 @@ function extractModelText(res: AiRunResponse | string): string {
   throw new Error('Empty model response');
 }
 
-function parseModelList(primary: string, fallbacks: string): string[] {
-  const list = [
-    primary,
-    ...fallbacks
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean),
-  ].filter(Boolean);
+export function parseModelList(...sources: string[]): string[] {
+  const list: string[] = [];
+  for (const source of sources) {
+    if (!source) continue;
+    for (const part of source.split(',')) {
+      const trimmed = part.trim();
+      if (trimmed) list.push(trimmed);
+    }
+  }
   return Array.from(new Set(list));
 }
 
@@ -53,7 +65,10 @@ export function normalizeImageDataUrl(rawImageBase64: string): string | null {
     trimmed,
   );
   if (dataUrlMatch) {
-    const mime = dataUrlMatch[1]!.toLowerCase() === 'image/jpg' ? 'image/jpeg' : dataUrlMatch[1]!.toLowerCase();
+    const mime =
+      dataUrlMatch[1]!.toLowerCase() === 'image/jpg'
+        ? 'image/jpeg'
+        : dataUrlMatch[1]!.toLowerCase();
     const b64 = dataUrlMatch[2]!.replace(/\s+/g, '');
     if (!b64) return null;
     return `data:${mime};base64,${b64}`;
@@ -78,7 +93,7 @@ async function runWithFallback(
     try {
       const output = await ai.run(model, {
         messages,
-        max_tokens: 512,
+        max_tokens: 1536,
         temperature: 0.2,
       });
       const text = extractModelText(output);
@@ -97,9 +112,10 @@ export async function analyzeFoodPhoto(
   imageDataUrl: string,
   hint?: string,
 ): Promise<AiFoodAnalysis> {
-  const userText = hint && hint.trim()
-    ? `請分析這張食物照片的營養與熱量。使用者補充提示：${hint.trim()}。請僅回傳 JSON。`
-    : '請分析這張食物照片中的餐點名稱、熱量（大卡）與三大營養素（蛋白質、碳水化合物、脂肪，單位克）。請僅回傳 JSON。';
+  const userText =
+    hint && hint.trim()
+      ? `請分析這張食物照片的餐點組成、份量（克）、熱量與三大營養素。以台灣外食／便當實際份量估算，含飯、醬與油。使用者補充提示：${hint.trim()}。請僅回傳 JSON。`
+      : '請分析這張食物照片中的餐點名稱、各項食材組成、可食重量（克）、總熱量（大卡）與三大營養素（蛋白質、碳水化合物、脂肪，單位克）。以台灣外食／便當實際份量估算，含飯、醬與油。請僅回傳 JSON。';
 
   const messages: AiChatMessage[] = [
     { role: 'system', content: SYSTEM_PROMPT },
@@ -112,7 +128,10 @@ export async function analyzeFoodPhoto(
     },
   ];
 
-  const models = parseModelList(config.visionModel, config.visionFallbackModels);
+  const models = parseModelList(
+    config.visionModel || DEFAULT_VISION_MODEL,
+    config.visionFallbackModels || DEFAULT_VISION_FALLBACK_MODELS,
+  );
   return runWithFallback(config.ai, models, messages);
 }
 
@@ -124,10 +143,14 @@ export async function analyzeFoodText(
     { role: 'system', content: SYSTEM_PROMPT },
     {
       role: 'user',
-      content: `請估算以下飲食描述的餐點名稱、總熱量（大卡）與三大營養素（蛋白質、碳水化合物、脂肪，單位克）：\n${description.trim()}\n請僅回傳 JSON。`,
+      content: `請估算以下飲食描述的餐點名稱、各項組成與可食重量（克）、總熱量（大卡）與三大營養素（蛋白質、碳水化合物、脂肪，單位克）。以台灣外食／便當實際份量估算，含飯、醬與油：\n${description.trim()}\n請僅回傳 JSON。`,
     },
   ];
 
-  const models = parseModelList(config.textModel, config.visionFallbackModels);
+  const models = parseModelList(
+    config.textModel || DEFAULT_TEXT_MODEL,
+    config.visionModel || DEFAULT_VISION_MODEL,
+    config.visionFallbackModels || DEFAULT_VISION_FALLBACK_MODELS,
+  );
   return runWithFallback(config.ai, models, messages);
 }

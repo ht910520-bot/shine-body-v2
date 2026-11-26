@@ -85,6 +85,15 @@ export const EXERCISE_MET_VALUES: Record<ExerciseType, number> = {
 
 export type AiConfidence = 'high' | 'medium' | 'low';
 
+export interface AiFoodItem {
+  name: string;
+  grams: number;
+  calories: number;
+  protein: number;
+  carbs: number;
+  fat: number;
+}
+
 export interface AiFoodAnalysis {
   name: string;
   calories: number;
@@ -93,6 +102,7 @@ export interface AiFoodAnalysis {
   fat: number;
   confidence: AiConfidence;
   notes: string;
+  items?: AiFoodItem[];
 }
 
 export interface SyncPullResponse {

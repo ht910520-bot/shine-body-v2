@@ -171,4 +171,104 @@ describe('AI JSON extraction and normalization', () => {
       notes: '測試',
     });
   });
+
+  it('recomputes meal totals from items sum even when model totals differ or are omitted', () => {
+    const normalized = normalizeAiFoodResult({
+      name: '排骨便當',
+      // Deliberately omit or understate top-level totals
+      calories: 540,
+      confidence: 'high',
+      notes: '台灣便當店正常份量，含油炸排骨與炒配菜用油',
+      items: [
+        { name: '炸排骨', grams: 160, calories: 380, protein: 26, carbs: 14.2, fat: 24.5 },
+        { name: '白飯', grams: 280, calories: 420, protein: 7, carbs: 92, fat: 1 },
+        { name: '炒青菜與配菜（含烹調油）', grams: 150, calories: 145, protein: 4.5, carbs: 12.3, fat: 8.6 },
+      ],
+    });
+
+    expect(normalized).toEqual({
+      name: '排骨便當',
+      calories: 945,
+      protein: 37.5,
+      carbs: 118.5,
+      fat: 34.1,
+      confidence: 'high',
+      notes: '台灣便當店正常份量，含油炸排骨與炒配菜用油',
+      items: [
+        { name: '炸排骨', grams: 160, calories: 380, protein: 26, carbs: 14.2, fat: 24.5 },
+        { name: '白飯', grams: 280, calories: 420, protein: 7, carbs: 92, fat: 1 },
+        { name: '炒青菜與配菜（含烹調油）', grams: 150, calories: 145, protein: 4.5, carbs: 12.3, fat: 8.6 },
+      ],
+    });
+  });
+
+  it('drops malformed items, clamps item fields, and caps at 20 items', () => {
+    const manyValid = Array.from({ length: 22 }, (_, i) => ({
+      name: `配菜${i + 1}`,
+      grams: 10,
+      calories: 20,
+      protein: 1,
+      carbs: 2,
+      fat: 0.5,
+    }));
+
+    const normalized = normalizeAiFoodResult({
+      name: '綜合拼盤',
+      confidence: 'medium',
+      notes: '',
+      items: [
+        null,
+        'not-an-object',
+        { name: '   ', grams: 100, calories: 200 },
+        {
+          name: '極端數值項目' + '長'.repeat(80),
+          grams: 9999,
+          calories: 8000,
+          protein: -5,
+          carbs: 999,
+          fat: 'bad',
+        },
+        ...manyValid,
+      ],
+    });
+
+    expect(normalized.items).toHaveLength(20);
+    expect(normalized.items![0]).toEqual({
+      name: ('極端數值項目' + '長'.repeat(80)).slice(0, 60),
+      grams: 2000,
+      calories: 3000,
+      protein: 0,
+      carbs: 500,
+      fat: 0,
+    });
+    // 1 clamped item (3000 kcal) + 19 valid items (19 * 20 = 380 kcal)
+    expect(normalized.calories).toBe(3380);
+    expect(normalized.protein).toBe(19);
+    expect(normalized.carbs).toBe(538);
+    expect(normalized.fat).toBe(9.5);
+  });
+
+  it('returns valid result without items when items array is empty or all malformed', () => {
+    const normalized = normalizeAiFoodResult({
+      name: '無糖豆漿',
+      calories: 140,
+      protein: 12,
+      carbs: 6,
+      fat: 7,
+      confidence: 'high',
+      notes: '約 350ml',
+      items: [null, { name: '' }],
+    });
+
+    expect(normalized).toEqual({
+      name: '無糖豆漿',
+      calories: 140,
+      protein: 12,
+      carbs: 6,
+      fat: 7,
+      confidence: 'high',
+      notes: '約 350ml',
+    });
+    expect('items' in normalized).toBe(false);
+  });
 });

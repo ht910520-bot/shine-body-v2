@@ -47,10 +47,10 @@ function createTestEnv(overrides: Partial<ApiEnv> = {}): ApiEnv {
         return { success: aiCalls <= 20 };
       },
     },
-    VISION_MODEL: '@cf/google/gemma-4-26b-a4b-it',
+    VISION_MODEL: '@cf/meta/llama-4-scout-17b-16e-instruct',
     VISION_FALLBACK_MODELS:
-      '@cf/mistralai/mistral-small-3.1-24b-instruct,@cf/google/gemma-3-12b-it',
-    TEXT_MODEL: '@cf/meta/llama-3.1-8b-instruct-fast',
+      '@cf/google/gemma-4-26b-a4b-it,@cf/mistralai/mistral-small-3.1-24b-instruct',
+    TEXT_MODEL: '@cf/google/gemma-4-26b-a4b-it',
     APP_ACCESS_CODE: 'shine-secret-2026',
     SESSION_SECRET: 'super-strong-hmac-signing-key-32bytes',
     ...overrides,
@@ -367,14 +367,16 @@ describe('Worker API sync, conflict handling, backups, and clear-cloud', () => {
 });
 
 describe('Worker AI endpoints', () => {
-  it('falls back to secondary vision model on failure and sends image_url content part', async () => {
+  it('falls back to secondary vision model on failure, uses max_tokens >= 1536, and returns items', async () => {
     const calledModels: string[] = [];
     let receivedImageUrl = '';
+    let receivedMaxTokens = 0;
 
     const env = createTestEnv({
       AI: {
         async run(model: string, input: AiRunInput) {
           calledModels.push(model);
+          receivedMaxTokens = input.max_tokens ?? 0;
           const userMsg = input.messages.find((m) => m.role === 'user');
           if (userMsg && Array.isArray(userMsg.content)) {
             const imgPart = userMsg.content.find((p) => p.type === 'image_url');
@@ -382,11 +384,12 @@ describe('Worker AI endpoints', () => {
               receivedImageUrl = imgPart.image_url.url;
             }
           }
-          if (model === '@cf/google/gemma-4-26b-a4b-it') {
+          if (model === '@cf/meta/llama-4-scout-17b-16e-instruct') {
             throw new Error('primary model busy');
           }
           return {
-            response: '```json\n{"name":"鮪魚飯糰","calories":210,"protein":6.5,"carbs":38,"fat":3.2,"confidence":"medium","notes":"超商三角飯糰"}\n```',
+            response:
+              '```json\n{"name":"鮪魚飯糰","calories":210,"protein":6.5,"carbs":38,"fat":3.2,"confidence":"medium","notes":"超商三角飯糰","items":[{"name":"白飯與海苔","grams":85,"calories":145,"protein":3,"carbs":33,"fat":0.5},{"name":"鮪魚美乃滋內餡","grams":25,"calories":75,"protein":3.5,"carbs":5,"fat":4.5}]}\n```',
           };
         },
       },
@@ -408,20 +411,84 @@ describe('Worker AI endpoints', () => {
     );
 
     expect(res.status).toBe(200);
+    expect(receivedMaxTokens).toBeGreaterThanOrEqual(1536);
     expect(calledModels).toEqual([
+      '@cf/meta/llama-4-scout-17b-16e-instruct',
       '@cf/google/gemma-4-26b-a4b-it',
-      '@cf/mistralai/mistral-small-3.1-24b-instruct',
     ]);
     expect(receivedImageUrl.startsWith('data:image/jpeg;base64,')).toBe(true);
     expect(await res.json()).toEqual({
       name: '鮪魚飯糰',
-      calories: 210,
+      calories: 220,
       protein: 6.5,
       carbs: 38,
-      fat: 3.2,
+      fat: 5,
       confidence: 'medium',
       notes: '超商三角飯糰',
+      items: [
+        { name: '白飯與海苔', grams: 85, calories: 145, protein: 3, carbs: 33, fat: 0.5 },
+        { name: '鮪魚美乃滋內餡', grams: 25, calories: 75, protein: 3.5, carbs: 5, fat: 4.5 },
+      ],
     });
+  });
+
+  it('uses unique Gemma 4 -> Scout -> Mistral fallback chain for /api/analyze-text', async () => {
+    const calledModels: string[] = [];
+    let userPromptText = '';
+
+    const env = createTestEnv({
+      AI: {
+        async run(model: string, input: AiRunInput) {
+          calledModels.push(model);
+          const userMsg = input.messages.find((m) => m.role === 'user');
+          if (userMsg && typeof userMsg.content === 'string') {
+            userPromptText = userMsg.content;
+          }
+          if (model !== '@cf/mistralai/mistral-small-3.1-24b-instruct') {
+            throw new Error(`${model} unavailable`);
+          }
+          return {
+            response: JSON.stringify({
+              name: '排骨便當',
+              calories: 920,
+              protein: 36,
+              carbs: 108,
+              fat: 36,
+              confidence: 'medium',
+              notes: '台灣外食便當標準份量',
+              items: [
+                { name: '炸排骨', grams: 160, calories: 380, protein: 25, carbs: 14, fat: 25 },
+                { name: '白飯', grams: 280, calories: 420, protein: 7, carbs: 92, fat: 1 },
+                { name: '配菜與烹調油', grams: 140, calories: 120, protein: 4, carbs: 8, fat: 8 },
+              ],
+            }),
+          };
+        },
+      },
+    });
+    const store = new MemoryShineStore();
+    const cookie = await makeAuthCookie(env);
+
+    const res = await handleRequest(
+      new Request('https://shine.example/api/analyze-text', {
+        method: 'POST',
+        headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ description: '排骨便當' }),
+      }),
+      env,
+      store,
+    );
+
+    expect(res.status).toBe(200);
+    expect(calledModels).toEqual([
+      '@cf/google/gemma-4-26b-a4b-it',
+      '@cf/meta/llama-4-scout-17b-16e-instruct',
+      '@cf/mistralai/mistral-small-3.1-24b-instruct',
+    ]);
+    expect(userPromptText).toContain('以台灣外食／便當實際份量估算，含飯、醬與油');
+    const body = (await res.json()) as { calories: number; items?: unknown[] };
+    expect(body.calories).toBe(920);
+    expect(body.items).toHaveLength(3);
   });
 
   it('rejects oversized image (>1.5 MB) and oversized text (>500 chars), and enforces AI_LIMITER', async () => {

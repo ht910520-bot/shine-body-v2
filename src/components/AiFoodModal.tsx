@@ -1,14 +1,15 @@
-import { useState, type ChangeEvent } from 'react';
+import { useRef, useState, type ChangeEvent } from 'react';
 import {
   MEAL_TYPE_LABELS,
   MEAL_TYPE_ORDER,
   type AiFoodAnalysis,
+  type AiFoodItem,
   type MealData,
   type MealType,
 } from '../../shared/types';
 import { MAX_AI_HINT_LENGTH, MAX_AI_TEXT_LENGTH } from '../../shared/validation';
 import { ApiError, analyzeFoodByPhoto, analyzeFoodByText } from '../lib/api';
-import { downsizeImageToJpegDataUrl } from '../lib/image';
+import { IMAGE_READ_ERROR_MESSAGE, downsizeImageToJpegDataUrl } from '../lib/image';
 
 interface AiFoodModalProps {
   date: string;
@@ -18,11 +19,88 @@ interface AiFoodModalProps {
   onUnauthorized: () => void;
 }
 
+interface EditableFoodItem {
+  name: string;
+  grams: string;
+  calories: string;
+  protein: number;
+  carbs: number;
+  fat: number;
+  kcalPerGram: number | null;
+  proteinPerGram: number | null;
+  carbsPerGram: number | null;
+  fatPerGram: number | null;
+}
+
 const CONFIDENCE_LABELS: Record<AiFoodAnalysis['confidence'], { text: string; cls: string }> = {
   high: { text: '高信心度', cls: 'bg-emerald-100 text-emerald-700' },
   medium: { text: '中信心度', cls: 'bg-amber-100 text-amber-800' },
   low: { text: '低信心度', cls: 'bg-rose-100 text-rose-700' },
 };
+
+function round1(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+function toEditableItems(items: AiFoodItem[], divisor: number): EditableFoodItem[] {
+  const safeDiv = divisor > 0 ? divisor : 1;
+  return items.map((item) => {
+    const hasGrams = item.grams > 0;
+    const scaledGrams = Math.round(item.grams / safeDiv);
+    const scaledCalories = Math.round(item.calories / safeDiv);
+    const scaledProtein = round1(item.protein / safeDiv);
+    const scaledCarbs = round1(item.carbs / safeDiv);
+    const scaledFat = round1(item.fat / safeDiv);
+
+    return {
+      name: item.name,
+      grams: String(scaledGrams),
+      calories: String(scaledCalories),
+      protein: scaledProtein,
+      carbs: scaledCarbs,
+      fat: scaledFat,
+      kcalPerGram: hasGrams ? item.calories / item.grams : null,
+      proteinPerGram: hasGrams ? item.protein / item.grams : null,
+      carbsPerGram: hasGrams ? item.carbs / item.grams : null,
+      fatPerGram: hasGrams ? item.fat / item.grams : null,
+    };
+  });
+}
+
+function sumEditableItems(items: EditableFoodItem[]): {
+  calories: number;
+  protein: number;
+  carbs: number;
+  fat: number;
+} {
+  let calories = 0;
+  let protein = 0;
+  let carbs = 0;
+  let fat = 0;
+
+  for (const item of items) {
+    const kcal = Number(item.calories);
+    if (Number.isFinite(kcal) && kcal > 0) {
+      calories += kcal;
+    }
+    if (Number.isFinite(item.protein) && item.protein > 0) {
+      protein += item.protein;
+    }
+    if (Number.isFinite(item.carbs) && item.carbs > 0) {
+      carbs += item.carbs;
+    }
+    if (Number.isFinite(item.fat) && item.fat > 0) {
+      fat += item.fat;
+    }
+  }
+
+  return {
+    calories: Math.round(calories),
+    protein: round1(protein),
+    carbs: round1(carbs),
+    fat: round1(fat),
+  };
+}
 
 export function AiFoodModal({
   date,
@@ -31,8 +109,12 @@ export function AiFoodModal({
   onAddMeal,
   onUnauthorized,
 }: AiFoodModalProps) {
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
+  const albumInputRef = useRef<HTMLInputElement | null>(null);
+
   const [mode, setMode] = useState<'photo' | 'text'>('photo');
   const [previewDataUrl, setPreviewDataUrl] = useState<string | null>(null);
+  const [processingImage, setProcessingImage] = useState(false);
   const [hint, setHint] = useState('');
   const [description, setDescription] = useState('');
   const [loading, setLoading] = useState(false);
@@ -48,27 +130,57 @@ export function AiFoodModal({
   const [carbs, setCarbs] = useState('0');
   const [fat, setFat] = useState('0');
   const [notes, setNotes] = useState('');
+  const [editableItems, setEditableItems] = useState<EditableFoodItem[]>([]);
+
+  const applyTotals = (totals: {
+    calories: number;
+    protein: number;
+    carbs: number;
+    fat: number;
+  }) => {
+    setCalories(String(totals.calories));
+    setProtein(String(totals.protein));
+    setCarbs(String(totals.carbs));
+    setFat(String(totals.fat));
+  };
 
   const applyScaledResult = (result: AiFoodAnalysis, divisor: number) => {
     const safeDiv = divisor > 0 ? divisor : 1;
     setName(result.name);
-    setCalories(String(Math.round(result.calories / safeDiv)));
-    setProtein(String(Math.round((result.protein / safeDiv) * 10) / 10));
-    setCarbs(String(Math.round((result.carbs / safeDiv) * 10) / 10));
-    setFat(String(Math.round((result.fat / safeDiv) * 10) / 10));
+
+    if (result.items && result.items.length > 0) {
+      const nextItems = toEditableItems(result.items, safeDiv);
+      setEditableItems(nextItems);
+      applyTotals(sumEditableItems(nextItems));
+    } else {
+      setEditableItems([]);
+      applyTotals({
+        calories: Math.round(result.calories / safeDiv),
+        protein: round1(result.protein / safeDiv),
+        carbs: round1(result.carbs / safeDiv),
+        fat: round1(result.fat / safeDiv),
+      });
+    }
+
     const shareNote = safeDiv !== 1 ? `（除以 ${safeDiv} 人份）` : '';
     setNotes(`${result.notes}${shareNote}`.trim());
   };
 
   const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const input = e.target;
+    const file = input.files?.[0];
+    input.value = '';
     if (!file) return;
+
     setError(null);
+    setProcessingImage(true);
     try {
       const dataUrl = await downsizeImageToJpegDataUrl(file);
       setPreviewDataUrl(dataUrl);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '圖片處理失敗');
+      setError(err instanceof Error && err.message ? err.message : IMAGE_READ_ERROR_MESSAGE);
+    } finally {
+      setProcessingImage(false);
     }
   };
 
@@ -112,6 +224,57 @@ export function AiFoodModal({
     if (baseResult) {
       applyScaledResult(baseResult, nextDiv);
     }
+  };
+
+  const handleItemNameChange = (index: number, nextName: string) => {
+    setEditableItems((prev) =>
+      prev.map((item, idx) => (idx === index ? { ...item, name: nextName } : item)),
+    );
+  };
+
+  const handleItemGramsChange = (index: number, rawValue: string) => {
+    const next = editableItems.map((item, idx) => {
+      if (idx !== index) return item;
+      const parsed = Number(rawValue);
+      const safeGrams = Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+
+      if (item.kcalPerGram !== null) {
+        return {
+          ...item,
+          grams: rawValue,
+          calories: String(Math.round(safeGrams * item.kcalPerGram)),
+          protein:
+            item.proteinPerGram !== null ? round1(safeGrams * item.proteinPerGram) : item.protein,
+          carbs: item.carbsPerGram !== null ? round1(safeGrams * item.carbsPerGram) : item.carbs,
+          fat: item.fatPerGram !== null ? round1(safeGrams * item.fatPerGram) : item.fat,
+        };
+      }
+      return { ...item, grams: rawValue };
+    });
+    setEditableItems(next);
+    applyTotals(sumEditableItems(next));
+  };
+
+  const handleItemCaloriesChange = (index: number, rawValue: string) => {
+    const next = editableItems.map((item, idx) => {
+      if (idx !== index) return item;
+      const parsedKcal = Number(rawValue);
+      const parsedGrams = Number(item.grams);
+      const nextKcalPerGram =
+        Number.isFinite(parsedKcal) &&
+        parsedKcal >= 0 &&
+        Number.isFinite(parsedGrams) &&
+        parsedGrams > 0
+          ? parsedKcal / parsedGrams
+          : item.kcalPerGram;
+      return {
+        ...item,
+        calories: rawValue,
+        kcalPerGram: nextKcalPerGram,
+      };
+    });
+    setEditableItems(next);
+    applyTotals(sumEditableItems(next));
   };
 
   const handleSave = () => {
@@ -184,7 +347,24 @@ export function AiFoodModal({
 
         {mode === 'photo' ? (
           <div className="space-y-3">
-            <label className="flex cursor-pointer flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-rose-200 bg-rose-50/40 p-4 text-center transition hover:bg-rose-50">
+            {/* Hidden file inputs: camera (with capture) and album (without capture) */}
+            <input
+              ref={cameraInputRef}
+              type="file"
+              accept="image/*"
+              capture="environment"
+              onChange={handleFileChange}
+              className="hidden"
+            />
+            <input
+              ref={albumInputRef}
+              type="file"
+              accept="image/*,.heic,.heif,image/heic,image/heif"
+              onChange={handleFileChange}
+              className="hidden"
+            />
+
+            <div className="flex flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-rose-200 bg-rose-50/40 p-4 text-center">
               {previewDataUrl ? (
                 <img
                   src={previewDataUrl}
@@ -194,18 +374,36 @@ export function AiFoodModal({
               ) : (
                 <>
                   <span className="text-2xl">📸</span>
-                  <span className="text-sm font-medium text-slate-600">點擊拍照或從相簿選擇照片</span>
-                  <span className="text-xs text-slate-400">自動縮放至 1024px JPEG 以加速辨識</span>
+                  <span className="text-sm font-medium text-slate-600">
+                    {processingImage ? '正在轉換並壓縮照片...' : '請拍照或從相簿選擇餐點照片'}
+                  </span>
+                  <span className="text-xs text-slate-400">
+                    支援 iPhone HEIC，自動轉為 1024px JPEG
+                  </span>
                 </>
               )}
-              <input
-                type="file"
-                accept="image/*"
-                capture="environment"
-                onChange={handleFileChange}
-                className="hidden"
-              />
-            </label>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={processingImage || loading}
+                onClick={() => cameraInputRef.current?.click()}
+                className="flex items-center justify-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 py-2.5 text-sm font-semibold text-rose-600 transition hover:bg-rose-100 disabled:opacity-60"
+              >
+                <span>📷</span>
+                <span>拍照</span>
+              </button>
+              <button
+                type="button"
+                disabled={processingImage || loading}
+                onClick={() => albumInputRef.current?.click()}
+                className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-60"
+              >
+                <span>🖼️</span>
+                <span>從相簿選</span>
+              </button>
+            </div>
 
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-600">
@@ -242,7 +440,7 @@ export function AiFoodModal({
 
         <button
           type="button"
-          disabled={loading}
+          disabled={loading || processingImage}
           onClick={() => void handleAnalyze()}
           className="mt-3 w-full rounded-xl bg-gradient-to-r from-rose-400 to-pink-500 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:opacity-95 disabled:opacity-60"
         >
@@ -375,6 +573,65 @@ export function AiFoodModal({
                 />
               </div>
             </div>
+
+            {/* Per-item breakdown */}
+            {editableItems.length > 0 && (
+              <div className="space-y-2 rounded-xl border border-slate-100 bg-slate-50/70 p-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-slate-700">
+                    分項明細（{editableItems.length} 項）
+                  </span>
+                  <span className="text-[11px] text-slate-400">修改克數或熱量會同步更新總計</span>
+                </div>
+                <div className="space-y-2">
+                  {editableItems.map((item, idx) => (
+                    <div
+                      key={idx}
+                      className="rounded-lg border border-slate-200/80 bg-white p-2 space-y-1.5"
+                    >
+                      <div className="grid grid-cols-12 items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={item.name}
+                          onChange={(e) => handleItemNameChange(idx, e.target.value)}
+                          aria-label={`品項 ${idx + 1} 名稱`}
+                          className="col-span-6 rounded-lg border border-slate-200 px-2 py-1 text-xs font-medium text-slate-700 focus:border-rose-400 focus:outline-none"
+                        />
+                        <div className="col-span-3 flex items-center gap-1">
+                          <input
+                            type="number"
+                            min={0}
+                            max={2000}
+                            value={item.grams}
+                            onChange={(e) => handleItemGramsChange(idx, e.target.value)}
+                            aria-label={`品項 ${idx + 1} 克數`}
+                            className="w-full rounded-lg border border-slate-200 px-1.5 py-1 text-right text-xs text-slate-700 focus:border-rose-400 focus:outline-none"
+                          />
+                          <span className="text-[11px] text-slate-400">g</span>
+                        </div>
+                        <div className="col-span-3 flex items-center gap-1">
+                          <input
+                            type="number"
+                            min={0}
+                            max={3000}
+                            value={item.calories}
+                            onChange={(e) => handleItemCaloriesChange(idx, e.target.value)}
+                            aria-label={`品項 ${idx + 1} 熱量`}
+                            className="w-full rounded-lg border border-slate-200 px-1.5 py-1 text-right text-xs font-semibold text-rose-600 focus:border-rose-400 focus:outline-none"
+                          />
+                          <span className="text-[11px] text-slate-400">卡</span>
+                        </div>
+                      </div>
+                      {(item.protein > 0 || item.carbs > 0 || item.fat > 0) && (
+                        <div className="text-[11px] text-slate-400">
+                          蛋白 {item.protein}g · 碳水 {item.carbs}g · 脂肪 {item.fat}g
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             <div>
               <label className="mb-1 block text-xs text-slate-500">備註</label>

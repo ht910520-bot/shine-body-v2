@@ -4,6 +4,7 @@ import {
   MEAL_TYPE_ORDER,
   type AiConfidence,
   type AiFoodAnalysis,
+  type AiFoodItem,
   type ExerciseData,
   type ExerciseType,
   type MealData,
@@ -485,6 +486,32 @@ function normalizeConfidence(value: unknown): AiConfidence {
   return 'medium';
 }
 
+const MAX_AI_FOOD_ITEMS = 20;
+const MAX_AI_ITEM_NAME_LENGTH = 60;
+
+function normalizeAiFoodItems(rawItems: unknown): AiFoodItem[] {
+  if (!Array.isArray(rawItems)) return [];
+  const items: AiFoodItem[] = [];
+
+  for (const entry of rawItems) {
+    if (items.length >= MAX_AI_FOOD_ITEMS) break;
+    if (!isPlainObject(entry)) continue;
+    const rawName = typeof entry.name === 'string' ? entry.name.trim() : '';
+    if (!rawName) continue;
+
+    items.push({
+      name: rawName.slice(0, MAX_AI_ITEM_NAME_LENGTH),
+      grams: clampNumber(entry.grams, 0, 2000, 0),
+      calories: clampNumber(entry.calories, 0, 3000, 0),
+      protein: clampNumber(entry.protein, 0, 500, 1),
+      carbs: clampNumber(entry.carbs, 0, 500, 1),
+      fat: clampNumber(entry.fat, 0, 500, 1),
+    });
+  }
+
+  return items;
+}
+
 export function normalizeAiFoodResult(raw: unknown): AiFoodAnalysis {
   if (!isPlainObject(raw)) {
     throw new Error('Parsed AI result is not an object');
@@ -492,13 +519,34 @@ export function normalizeAiFoodResult(raw: unknown): AiFoodAnalysis {
 
   const rawName = typeof raw.name === 'string' ? raw.name.trim() : '';
   const name = (rawName || '未命名食物').slice(0, 80);
+  const confidence = normalizeConfidence(raw.confidence);
+  const rawNotes = typeof raw.notes === 'string' ? raw.notes.trim() : '';
+  const notes = rawNotes.slice(0, 300);
+
+  const items = normalizeAiFoodItems(raw.items);
+
+  if (items.length > 0) {
+    const calories = Math.round(items.reduce((sum, item) => sum + item.calories, 0));
+    const protein = Math.round(items.reduce((sum, item) => sum + item.protein, 0) * 10) / 10;
+    const carbs = Math.round(items.reduce((sum, item) => sum + item.carbs, 0) * 10) / 10;
+    const fat = Math.round(items.reduce((sum, item) => sum + item.fat, 0) * 10) / 10;
+
+    return {
+      name,
+      calories,
+      protein,
+      carbs,
+      fat,
+      confidence,
+      notes,
+      items,
+    };
+  }
+
   const calories = clampNumber(raw.calories, 0, 5000, 0);
   const protein = clampNumber(raw.protein, 0, 500, 1);
   const carbs = clampNumber(raw.carbs, 0, 500, 1);
   const fat = clampNumber(raw.fat, 0, 500, 1);
-  const confidence = normalizeConfidence(raw.confidence);
-  const rawNotes = typeof raw.notes === 'string' ? raw.notes.trim() : '';
-  const notes = rawNotes.slice(0, 300);
 
   return {
     name,
